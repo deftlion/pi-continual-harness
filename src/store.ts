@@ -10,7 +10,8 @@
 //     to a markdown file pi-reflect can read and refine offline, and pi-mem can
 //     ingest. Best-effort; the package works without it.
 
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { KIND_LABEL, KIND_ORDER } from "./types.js";
@@ -675,8 +676,31 @@ async function writeFileDur(path: string, body: string): Promise<void> {
   // mkdir errors propagate (not swallowed): an EPERM here is the real cause
   // of the failed export and far more diagnosable than the writeFile error
   // it would defer it to.
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, body, "utf8");
+  const dir = dirname(path);
+  await mkdir(dir, { recursive: true });
+  let mode = 0o666; // New files retain writeFile's usual umask-filtered mode.
+  try {
+    mode = (await stat(path)).mode & 0o777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+
+  const tmp = join(dir, `.harness-export-${randomUUID()}.tmp`);
+  // Only an opened file is ours to remove: an exclusive-create collision must
+  // never delete the existing entry. The mode cannot broaden POSIX mode bits.
+  const handle = await open(tmp, "wx", mode);
+  let closed = false;
+  try {
+    await writeFile(handle, body, "utf8");
+    await handle.close();
+    closed = true;
+    await rename(tmp, path);
+  } catch (err) {
+    // Cleanup errors must not hide the write, close, or rename failure.
+    if (!closed) await handle.close().catch(() => {});
+    await rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 export async function exportDurable(path = DEFAULT_DURABLE_PATH): Promise<string> {

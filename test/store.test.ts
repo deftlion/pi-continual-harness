@@ -3,9 +3,30 @@
 // callback, which decouples it from the ExtensionAPI.
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { open, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: vi.fn(actual.open),
+    rename: vi.fn(actual.rename),
+    rm: vi.fn(actual.rm),
+    stat: vi.fn(actual.stat),
+    writeFile: vi.fn(actual.writeFile),
+  };
+});
 import {
   adoptOrphans,
   applyDeltas,
@@ -539,6 +560,352 @@ describe("exportDurable", () => {
       // Inactive skill must not appear.
       expect(body).not.toContain("hidden one");
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("durable exports — atomic replacement", () => {
+  const emptyExport = "# Continual Harness State\n\n_(no active items)_\n";
+
+  beforeEach(() => {
+    reset();
+    resetTombstones();
+  });
+
+  // The old writer passes the destination path, while an atomic writer may
+  // pass its already exclusively opened temporary FileHandle to writeFile.
+  function isExportWrite(target: Parameters<typeof writeFile>[0], file: string): boolean {
+    return (
+      target === file ||
+      (typeof target === "object" && target !== null && "fd" in target && "writeFile" in target)
+    );
+  }
+
+  function deferred(): { promise: Promise<void>; resolve: () => void } {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  it("keeps the old bytes readable until a partial write completes and is replaced", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-"));
+    const file = join(dir, "state.md");
+    const oldBytes = Buffer.from([0xff, 0x00, 0x41, 0x42, 0x0a]);
+    writeFileSync(file, oldBytes, { mode: 0o600 });
+    const paused = deferred();
+    const resume = deferred();
+    const split = Math.floor(emptyExport.length / 2);
+    vi.mocked(writeFile).mockImplementation(async (target, data, options) => {
+      if (!isExportWrite(target, file)) return actual.writeFile(target, data, options);
+      if (typeof data !== "string") throw new Error("expected a string export");
+      await actual.writeFile(target, data.slice(0, split), options);
+      paused.resolve();
+      await resume.promise;
+      await actual.writeFile(target, data.slice(split), { encoding: "utf8", flag: "a" });
+    });
+    const writing = exportDurable(file);
+    try {
+      await Promise.race([
+        paused.promise,
+        writing.then(() => {
+          throw new Error("export completed before the partial write was observed");
+        }),
+      ]);
+      expect(readFileSync(file)).toEqual(oldBytes);
+      const temps = readdirSync(dir).filter((name) => name !== "state.md");
+      expect(temps).toHaveLength(1);
+      const temp = join(dir, temps[0]!);
+      expect(readFileSync(temp)).toEqual(Buffer.from(emptyExport.slice(0, split)));
+      if (process.platform !== "win32") expect(statSync(temp).mode & 0o077).toBe(0);
+      resume.resolve();
+      await expect(writing).resolves.toBe(file);
+      expect(readFileSync(file)).toEqual(Buffer.from(emptyExport));
+      if (process.platform !== "win32") expect(statSync(file).mode & 0o077).toBe(0);
+      expect(readdirSync(dir)).toEqual(["state.md"]);
+    } finally {
+      resume.resolve();
+      await Promise.allSettled([writing]);
+      vi.mocked(writeFile).mockReset();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains the old bytes and removes the temporary file after a partial-write failure", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-"));
+    const file = join(dir, "state.md");
+    const oldBytes = Buffer.from([0xff, 0x00, 0x43, 0x44]);
+    const failure = new Error("injected partial-write failure");
+    writeFileSync(file, oldBytes);
+    vi.mocked(writeFile).mockImplementation(async (target, data, options) => {
+      if (!isExportWrite(target, file)) return actual.writeFile(target, data, options);
+      if (typeof data !== "string") throw new Error("expected a string export");
+      await actual.writeFile(target, data.slice(0, Math.floor(data.length / 2)), options);
+      throw failure;
+    });
+    try {
+      await expect(exportDurable(file)).rejects.toBe(failure);
+      expect(readFileSync(file)).toEqual(oldBytes);
+      expect(readdirSync(dir)).toEqual(["state.md"]);
+    } finally {
+      vi.mocked(writeFile).mockReset();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains the old bytes and removes the completed temporary file when rename fails", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-"));
+    const file = join(dir, "state.md");
+    const oldBytes = Buffer.from([0xff, 0x00, 0x45, 0x46]);
+    const failure = new Error("injected rename failure");
+    writeFileSync(file, oldBytes);
+    let tempHandle: Awaited<ReturnType<typeof open>> | undefined;
+    vi.mocked(open).mockImplementation(async (target, flags, mode) => {
+      const handle = await actual.open(target, flags, mode);
+      if (typeof target === "string" && dirname(target) === dir) tempHandle = handle;
+      return handle;
+    });
+    vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (to !== file) return actual.rename(from, to);
+      expect(tempHandle?.fd).toBe(-1);
+      expect(dirname(String(from))).toBe(dir);
+      expect(readFileSync(from)).toEqual(Buffer.from(emptyExport));
+      expect(readFileSync(file)).toEqual(oldBytes);
+      throw failure;
+    });
+    try {
+      await expect(exportDurable(file)).rejects.toBe(failure);
+      expect(readFileSync(file)).toEqual(oldBytes);
+      expect(readdirSync(dir)).toEqual(["state.md"]);
+    } finally {
+      vi.mocked(open).mockReset();
+      vi.mocked(rename).mockReset();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a completed global replacement when the current project rename fails", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    setSessionProject("cur");
+    applyDeltas(
+      [
+        { op: "create", kind: "memory", content: "atomic global", evidence: "fixture" },
+        {
+          op: "create",
+          kind: "memory",
+          content: "atomic current",
+          evidence: "fixture",
+          scope: "project",
+        },
+        {
+          op: "create",
+          kind: "memory",
+          content: "atomic other",
+          evidence: "fixture",
+          scope: "project",
+          project: "other",
+        },
+      ],
+      vi.fn(),
+    );
+    const globalItem = getState().items[0]!;
+    const currentItem = getState().items[1]!;
+    const expectedGlobal = Buffer.from(
+      `# Continual Harness State\n\n## Memory facts\n\n- **[${globalItem.id}]** (importance 0.50) atomic global\n  - evidence: fixture\n`,
+    );
+    const expectedCurrent = Buffer.from(
+      `# Continual Harness State\n\n## Memory facts\n\n- **[${currentItem.id}]** (importance 0.50) atomic current\n  - evidence: fixture\n  - scope: project (cur)\n`,
+    );
+    const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-layers-"));
+    const paths = { globalPath: join(dir, "global.md"), projectDir: join(dir, "projects") };
+    const current = join(paths.projectDir, "cur.md");
+    const other = join(paths.projectDir, "other.md");
+    const oldGlobal = Buffer.from([0xff, 0x00, 0x47]);
+    const oldCurrent = Buffer.from([0xff, 0x00, 0x48]);
+    const oldOther = Buffer.from([0xff, 0x00, 0x49]);
+    const failure = new Error("injected current-project rename failure");
+    mkdirSync(paths.projectDir);
+    writeFileSync(paths.globalPath, oldGlobal);
+    writeFileSync(current, oldCurrent);
+    writeFileSync(other, oldOther);
+    let globalRenamed = false;
+    vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (to === paths.globalPath) {
+        await actual.rename(from, to);
+        globalRenamed = true;
+        return;
+      }
+      if (to === current) {
+        expect(globalRenamed).toBe(true);
+        expect(readFileSync(paths.globalPath)).toEqual(expectedGlobal);
+        expect(dirname(String(from))).toBe(paths.projectDir);
+        expect(readFileSync(from)).toEqual(expectedCurrent);
+        throw failure;
+      }
+      return actual.rename(from, to);
+    });
+    try {
+      await expect(exportDurableLayers(paths, "cur")).rejects.toBe(failure);
+      expect(globalRenamed).toBe(true);
+      expect(readFileSync(paths.globalPath)).toEqual(expectedGlobal);
+      expect(readFileSync(current)).toEqual(oldCurrent);
+      expect(readFileSync(other)).toEqual(oldOther);
+      expect(readdirSync(dir).sort()).toEqual(["global.md", "projects"]);
+      expect(readdirSync(paths.projectDir).sort()).toEqual(["cur.md", "other.md"]);
+    } finally {
+      vi.mocked(rename).mockReset();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // Windows read-only files cannot necessarily be replaced by rename.
+  it.skipIf(process.platform === "win32")(
+    "does not add permissions when replacing an owner-read-only file",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-mode-"));
+      const file = join(dir, "state.md");
+      writeFileSync(file, "old destination", { mode: 0o400 });
+      const oldMode = statSync(file).mode & 0o777;
+      try {
+        await exportDurable(file);
+        expect(readFileSync(file)).toEqual(Buffer.from(emptyExport));
+        expect(statSync(file).mode & 0o777 & ~oldMode).toBe(0);
+        expect(readdirSync(dir)).toEqual(["state.md"]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("propagates a destination stat error instead of assuming a new file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-stat-"));
+    const file = join(dir, "state.md");
+    const oldBytes = Buffer.from("old destination");
+    const failure = Object.assign(new Error("injected stat failure"), { code: "EACCES" });
+    writeFileSync(file, oldBytes, { mode: 0o600 });
+    vi.mocked(stat).mockRejectedValueOnce(failure);
+    try {
+      await expect(exportDurable(file)).rejects.toBe(failure);
+      expect(readFileSync(file)).toEqual(oldBytes);
+      expect(readdirSync(dir)).toEqual(["state.md"]);
+    } finally {
+      vi.mocked(stat).mockReset();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not remove a foreign file when exclusive temporary creation collides", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-collision-"));
+    const file = join(dir, "state.md");
+    const oldBytes = Buffer.from("old destination");
+    const foreignBytes = Buffer.from("foreign temporary file");
+    let collision: string | undefined;
+    writeFileSync(file, oldBytes);
+    vi.mocked(open).mockImplementation(async (target, flags, mode) => {
+      if (typeof target === "string" && dirname(target) === dir) {
+        expect(flags).toBe("wx");
+        collision = target;
+        writeFileSync(target, foreignBytes, { flag: "wx" });
+      }
+      return actual.open(target, flags, mode);
+    });
+    try {
+      await expect(exportDurable(file)).rejects.toMatchObject({ code: "EEXIST" });
+      expect(collision).toBeDefined();
+      expect(readFileSync(collision!)).toEqual(foreignBytes);
+      expect(readFileSync(file)).toEqual(oldBytes);
+      expect(readdirSync(dir)).toHaveLength(2);
+    } finally {
+      vi.mocked(open).mockReset();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the old file and removes its temporary file when close fails", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-close-"));
+    const file = join(dir, "state.md");
+    const oldBytes = Buffer.from("old destination");
+    const failure = new Error("injected close failure");
+    let renamed = false;
+    writeFileSync(file, oldBytes);
+    vi.mocked(open).mockImplementation(async (target, flags, mode) => {
+      const handle = await actual.open(target, flags, mode);
+      if (typeof target === "string" && dirname(target) === dir) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          throw failure;
+        };
+      }
+      return handle;
+    });
+    vi.mocked(rename).mockImplementation(async (from, to) => {
+      if (to === file) renamed = true;
+      return actual.rename(from, to);
+    });
+    try {
+      await expect(exportDurable(file)).rejects.toBe(failure);
+      expect(renamed).toBe(false);
+      expect(readFileSync(file)).toEqual(oldBytes);
+      expect(readdirSync(dir)).toEqual(["state.md"]);
+    } finally {
+      vi.mocked(open).mockReset();
+      vi.mocked(rename).mockReset();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the original write error even if close and cleanup also fail", async () => {
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const dir = mkdtempSync(join(tmpdir(), "pi-ch-atomic-errors-"));
+    const file = join(dir, "state.md");
+    const oldBytes = Buffer.from("old destination");
+    const failure = new Error("injected write failure");
+    let temporary: string | undefined;
+    let cleanupAttempted = false;
+    writeFileSync(file, oldBytes);
+    vi.mocked(open).mockImplementation(async (target, flags, mode) => {
+      const handle = await actual.open(target, flags, mode);
+      if (typeof target === "string" && dirname(target) === dir) {
+        temporary = target;
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          throw new Error("injected close failure");
+        };
+      }
+      return handle;
+    });
+    vi.mocked(writeFile).mockImplementation(async (target, data, options) => {
+      if (!isExportWrite(target, file)) return actual.writeFile(target, data, options);
+      if (typeof data !== "string") throw new Error("expected a string export");
+      await actual.writeFile(target, data.slice(0, 4), options);
+      throw failure;
+    });
+    vi.mocked(rm).mockImplementation(async (target, options) => {
+      if (target === temporary) {
+        cleanupAttempted = true;
+        throw new Error("injected cleanup failure");
+      }
+      return actual.rm(target, options);
+    });
+    try {
+      await expect(exportDurable(file)).rejects.toBe(failure);
+      expect(cleanupAttempted).toBe(true);
+      expect(readFileSync(file)).toEqual(oldBytes);
+      expect(temporary).toBeDefined();
+      expect(readFileSync(temporary!)).toEqual(Buffer.from(emptyExport.slice(0, 4)));
+    } finally {
+      vi.mocked(open).mockReset();
+      vi.mocked(rm).mockReset();
+      vi.mocked(writeFile).mockReset();
       rmSync(dir, { recursive: true, force: true });
     }
   });
