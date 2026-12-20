@@ -365,9 +365,8 @@ export async function executeHarnessMutate(
   //    create without one gets `crossModel.defaultAudience`, and any model may
   //    update, deactivate or delete any item — the audited entry records actor
   //    and owner, and the result names the owner.
-  //  - OFF: the pre-0.26 isolation, whole — `audience` is stripped like every
-  //    server-only field, creates are model-bound, and an update/delete of
-  //    another model's item is rejected with the two-model error (rolled back).
+  //  - OFF: `audience` is stripped, creates are model-bound, and update/delete
+  //    require the same model ID regardless of provider (rolled back on mismatch).
   const config = await loadConfig();
   const crossModel = config.crossModel ?? DEFAULT_CROSS_MODEL;
   // With cross-model items OFF, `audience` joins the stripped fields below.
@@ -427,7 +426,7 @@ export async function executeHarnessMutate(
   // such on the audited entry. When the active model is unknown (no turn
   // started) there is no actor — creates become orphans, adopted next turn,
   // and the entry records none. With cross-model items OFF the actor also
-  // scopes update/delete to its own items (the pre-0.26 isolation).
+  // scopes update/delete to items with the same model ID.
   // authoredBy:"agent" is the trust boundary: everything written through this
   // tool (creates AND content rewrites) stamps provenance: "agent".
   //

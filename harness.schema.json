@@ -230,7 +230,7 @@
         "enabled": {
           "type": "boolean",
           "default": true,
-          "description": "false restores strict per-model isolation completely: only a model's own items are injected and listed, only the owner model may update or delete an item, and the `audience` field is ignored. Model groups are ignored too."
+          "description": "false scopes injection and default listing to the full provider/id owner key and requires matching model IDs for updates and deletes regardless of provider. Audience and model groups are ignored."
         },
         "defaultAudience": {
           "type": "string",

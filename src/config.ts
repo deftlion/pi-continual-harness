@@ -121,11 +121,10 @@ export interface NormalizedIssueProposer {
 /** Resolved cross-model policy (issue #51). Populated by loadConfig, so the
  *  value here is always fully-populated. */
 export interface NormalizedCrossModel {
-  /** Master switch, default true. `false` restores the pre-0.26 strict
-   *  per-model isolation COMPLETELY: only a model's own items are injected and
-   *  listed by default, only the owner model may update or delete an item (the
-   *  two-model ownership error returns), `audience` is ignored at the tool
-   *  boundary, and the audience migration is skipped. */
+  /** Master switch, default true. With `false`, injection and default listing
+   *  are scoped to the owner key, update/delete require matching model IDs
+   *  regardless of provider, `audience` is ignored at the tool boundary, and
+   *  the audience migration is skipped. */
   enabled: boolean;
   /** Audience of a create whose delta omits `audience`. Default "model":
    *  nothing reaches other models until it is declared general. */
@@ -295,7 +294,7 @@ export const DEFAULT_CONFIG: HarnessConfig = {
   // inject under every model and any model can maintain any item, with the
   // actor and owner recorded on the audited entry. New creates default to
   // `model`, so nothing crosses models until it is declared general.
-  // `crossModel.enabled: false` restores the pre-0.26 isolation completely.
+  // `crossModel.enabled: false` limits visibility and requires matching model IDs for edits.
   crossModel: DEFAULT_CROSS_MODEL,
   // ON by default: importance-ordered, maxPerKind 10, maxTokens 1500. A no-op
   // for small stores; protective as the harness accumulates. Opt out with

@@ -792,6 +792,33 @@ describe("harness_mutate boundary — maintaining another model's item", () => {
     expect(fake.entries).toHaveLength(0);
   });
 
+  it("with crossModel.enabled false, matches the full model ID across providers", async () => {
+    await cfg.use({ crossModel: { enabled: false } });
+    const owner = "gateway-a/namespace/model";
+    const actor = "gateway-b/namespace/model";
+    const a = seed(owner);
+    const b = seed(owner);
+    const other = seed("gateway-a/other-namespace/model");
+    setActiveModelKey(actor);
+    const fake = registeredPi();
+
+    const res = await runMutate(fake.tools, [
+      { op: "update", id: a.id, content: "edited through another provider" },
+      { op: "delete", id: b.id, reason: "stale" },
+    ]);
+    expect(res.structuredContent).toEqual({ applied: 2, created: 0, updated: 1, deleted: 1 });
+    expect(getState().items.map((i) => [i.id, i.ownerModel])).toEqual([
+      [a.id, owner],
+      [other.id, other.ownerModel],
+    ]);
+    expect((fake.entries[0]!.data as EntryData).mutation?.actor).toBe(actor);
+
+    await expect(
+      runMutate(fake.tools, [{ op: "delete", id: other.id, reason: "different model ID" }]),
+    ).rejects.toThrow(`delete: item ${other.id} is owned by ${other.ownerModel}`);
+    expect(fake.entries).toHaveLength(1);
+  });
+
   it("with crossModel.enabled false the same update and delete are rejected with the exact two-model message", async () => {
     await cfg.use({ crossModel: { enabled: false } });
     const a = seed(GLM_53);

@@ -173,7 +173,7 @@ interface ApplyOptions {
   /** Audience stamped on a create whose delta omits it (the configured
    *  `crossModel.defaultAudience`); "model" when unset. */
   defaultAudience?: Audience;
-  /** Restore the pre-0.26 owner check on update/delete (see assertOwnsItem).
+  /** Require matching model IDs on update/delete, regardless of provider.
    *  Off by default: any model may maintain any item. */
   strictOwnership?: boolean;
 }
@@ -191,7 +191,7 @@ interface AppliedWithOp {
  *  owner and audience as the batch leaves it.
  *  `actorModel`, when set, is the model driving the turn: it stamps creates
  *  (items whose delta names no owner) and is recorded as the audit's actor.
- *  It restricts update/delete to that model's items ONLY when
+ *  It restricts update/delete to matching model IDs ONLY when
  *  `opts.strictOwnership` is set (the `crossModel.enabled: false` opt-out) —
  *  by default any model can maintain any item.
  *  `opts.authoredBy`, when set, is the WRITING SURFACE's trust class: creates
@@ -350,11 +350,15 @@ function applyDeltaScope(
   item.project = slug;
 }
 
-/** Enforce that `actorModel` owns `item` — ONLY in strict-ownership mode
- *  (`crossModel.enabled: false`: the pre-0.26 isolation, restored whole).
- *  No-op otherwise and whenever the actor is unknown (owner surfaces, the
- *  dedupe proposer, a turn without a model). Throws an audited,
- *  rollback-triggering error so the whole batch is refused. */
+/** Strip the provider prefix, preserving any slashes within the model ID. */
+function modelIdFromKey(key: string): string | undefined {
+  const slash = key.indexOf("/");
+  return slash > 0 && slash < key.length - 1 ? key.slice(slash + 1) : undefined;
+}
+
+/** In strict-ownership mode (`crossModel.enabled: false`), require matching
+ *  model IDs. Skip the check when the actor is unknown. A mismatch rejects
+ *  the whole batch; stored and audited keys retain their providers. */
 function assertOwnsItem(
   op: "update" | "delete",
   id: string,
@@ -363,7 +367,8 @@ function assertOwnsItem(
   strict?: boolean,
 ): void {
   if (!strict || actorModel === undefined) return;
-  if (item.ownerModel !== actorModel) {
+  const ownerId = modelIdFromKey(item.ownerModel);
+  if (ownerId === undefined || ownerId !== modelIdFromKey(actorModel)) {
     throw new Error(
       `${op}: item ${id} is owned by ${item.ownerModel || "(orphan)"}, not the active model ${actorModel}`,
     );
@@ -387,7 +392,7 @@ function assertOwnsItem(
  * harness_mutate tool and /refine's direct-apply proposers — so their
  * creates/rewrites stamp `provenance: "agent"`; owner surfaces omit it.
  * `opts.defaultAudience` is the audience of creates whose delta omits it.
- * `opts.strictOwnership` restores the pre-0.26 owner check on update/delete.
+ * `opts.strictOwnership` requires matching model IDs on update/delete.
  */
 export function applyDeltas(
   deltas: Delta[],

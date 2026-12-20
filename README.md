@@ -459,10 +459,10 @@ How the binding is set and respected:
   A direct-apply proposer batch (for example `/refine --proposer dedupe`)
   records the same `actor`.
   `/tree` to the entry before the batch undoes it.
-- **`crossModel.enabled: false` is the kill switch.** It restores the pre-0.26
-  isolation: a model's own items only, in injection and in the default
-  listings; `audience` ignored at the tool boundary; an update or delete of
-  another model's item rejected with
+- **`crossModel.enabled: false` is the kill switch.** Injection and default
+  listings use the full `provider/id` owner key. The tool ignores `audience`
+  and rejects an update or delete when the model IDs differ, regardless of
+  provider, with
   `update: item <id> is owned by <owner>, not the active model <actor>`.
   The migration below is skipped too. Nothing is dropped silently: the
   `/refine` prompt omits its audience rule, and when `harness_mutate` ignores

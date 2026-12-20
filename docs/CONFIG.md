@@ -219,12 +219,11 @@ keys — `$schema` included — and a `/harness setup` rewrite preserves it.
   model, a `model` item (the default) only under the model that created it.
   Any model can update, deactivate or delete any item, and the audited entry
   records the acting model and the owner.
-  - **`enabled`** (default `true`): `false` restores the pre-0.26 strict
-    per-model isolation. Only a model's own items are injected and returned
-    by the default `harness_list` view, `audience` is ignored at the
-    `harness_mutate` boundary, an update or delete of another model's item is
-    rejected, `/harness share` refuses to run, and the one-time audience
-    migration is skipped. The `modelGroups` are ignored too. Three
+  - **`enabled`** (default `true`): `false` limits injection and default
+    `harness_list` results to the full `provider/id` owner key. `harness_mutate`
+    ignores `audience` and rejects updates and deletes when the model IDs
+    differ, regardless of provider. `/harness share` refuses to run, the
+    one-time audience migration is skipped, and `modelGroups` are ignored. Three
     consequences are easy to miss:
     - **`/refine` prompt**: it carries no audience rule, because the field
       would be ignored.
