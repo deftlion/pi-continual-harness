@@ -9,7 +9,11 @@
 // (entry.ts) can register the tools WITHOUT importing this module's static
 // graph (store.ts); the execute implementations below are the lazy side.
 
-import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentToolResult,
+  ExtensionAPI,
+  ExtensionToolContext,
+} from "@earendil-works/pi-coding-agent";
 import {
   harnessListTool,
   harnessMutateTool,
@@ -60,7 +64,9 @@ const CROSS_MODEL_POINTER =
 export function registerTools(pi: ExtensionAPI): void {
   pi.registerTool(harnessListTool(async (_toolCallId, params) => executeHarnessList(params)));
   pi.registerTool(
-    harnessMutateTool(async (_toolCallId, params) => executeHarnessMutate(pi, params)),
+    harnessMutateTool(async (_toolCallId, params, _signal, _onUpdate, ctx) =>
+      executeHarnessMutate(pi, params, ctx),
+    ),
   );
 }
 
@@ -349,6 +355,7 @@ function crossModelLine(foreign: MutationOp[]): string {
 export async function executeHarnessMutate(
   pi: ExtensionAPI,
   params: HarnessMutateParams,
+  ctx?: ExtensionToolContext,
 ): Promise<AgentToolResult<unknown>> {
   const invalid = validateDeltas(params.deltas);
   if (invalid !== undefined) {
@@ -366,7 +373,7 @@ export async function executeHarnessMutate(
   //    update, deactivate or delete any item — the audited entry records actor
   //    and owner, and the result names the owner.
   //  - OFF: `audience` is stripped, creates are model-bound, and update/delete
-  //    require the same model ID regardless of provider (rolled back on mismatch).
+  //    require the owner key or an unambiguous same-ID catalog match.
   const config = await loadConfig();
   const crossModel = config.crossModel ?? DEFAULT_CROSS_MODEL;
   // With cross-model items OFF, `audience` joins the stripped fields below.
@@ -426,7 +433,7 @@ export async function executeHarnessMutate(
   // such on the audited entry. When the active model is unknown (no turn
   // started) there is no actor — creates become orphans, adopted next turn,
   // and the entry records none. With cross-model items OFF the actor also
-  // scopes update/delete to items with the same model ID.
+  // scopes update/delete to the owner or a catalog-confirmed model ID match.
   // authoredBy:"agent" is the trust boundary: everything written through this
   // tool (creates AND content rewrites) stamps provenance: "agent".
   //
@@ -439,10 +446,13 @@ export async function executeHarnessMutate(
     audit = batchAudit;
     append(snapshot, ver, batchAudit);
   };
-  const applied: AppliedDelta[] = applyDeltas(deltas, persist, getActiveModelKey(), {
+  const actor = getActiveModelKey();
+  const strictOwnership = !crossModel.enabled && deltas.some((d) => d.op !== "create");
+  const applied: AppliedDelta[] = applyDeltas(deltas, persist, actor, {
     authoredBy: "agent",
     defaultAudience: crossModel.enabled ? crossModel.defaultAudience : "model",
-    ...(crossModel.enabled ? {} : { strictOwnership: true }),
+    strictOwnership,
+    ownershipModels: strictOwnership && actor ? (ctx?.modelRegistry?.getAll() ?? []) : [],
   });
   const created = applied.filter((a) => a.op === "create").length;
   const updated = applied.filter((a) => a.op === "update").length;

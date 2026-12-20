@@ -230,7 +230,7 @@
         "enabled": {
           "type": "boolean",
           "default": true,
-          "description": "false scopes injection and default listing to the full provider/id owner key and requires matching model IDs for updates and deletes regardless of provider. Audience and model groups are ignored."
+          "description": "false scopes injection and default listing to the full provider/id owner key. Updates and deletes require the owner key or an unambiguous same-ID match in Pi's model catalog. Ambiguous catalog keys are rejected. Audience and model groups are ignored."
         },
         "defaultAudience": {
           "type": "string",

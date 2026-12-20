@@ -16,6 +16,7 @@ import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { audienceOf, isVisibleTo } from "../src/audience.js";
 import { loadConfig, resetConfigCache } from "../src/config.js";
+import continualHarness from "../src/entry.js";
 import { onSessionStart } from "../src/lifecycle.js";
 import {
   applyDeltas,
@@ -161,16 +162,21 @@ interface MutateResult {
   structuredContent: { applied: number; created: number; updated: number; deleted: number };
 }
 
-/** Drive the registered harness_mutate tool like pi does (toolCallId, params). */
+/** Drive the registered harness_mutate tool with Pi's execute argument order. */
 async function runMutate(
   tools: Map<string, Record<string, unknown>>,
   deltas: unknown[],
+  models: readonly { provider: string; id: string }[] = [],
 ): Promise<MutateResult> {
   const tool = tools.get("harness_mutate");
   if (!tool) throw new Error("harness_mutate is not registered");
-  return (await (tool.execute as (...a: unknown[]) => Promise<unknown>)(undefined, {
-    deltas,
-  })) as MutateResult;
+  return (await (tool.execute as (...a: unknown[]) => Promise<unknown>)(
+    "test-call",
+    { deltas },
+    undefined,
+    undefined,
+    { modelRegistry: { getAll: () => models } },
+  )) as MutateResult;
 }
 
 /** A fresh fake pi with both tools registered. */
@@ -792,31 +798,96 @@ describe("harness_mutate boundary — maintaining another model's item", () => {
     expect(fake.entries).toHaveLength(0);
   });
 
-  it("with crossModel.enabled false, matches the full model ID across providers", async () => {
+  it("matches the full catalog model ID across providers even when both parts contain slashes", async () => {
     await cfg.use({ crossModel: { enabled: false } });
-    const owner = "gateway-a/namespace/model";
-    const actor = "gateway-b/namespace/model";
+    const owner = "team/gateway-a/namespace/model";
+    const actor = "team/gateway-b/namespace/model";
     const a = seed(owner);
     const b = seed(owner);
-    const other = seed("gateway-a/other-namespace/model");
+    const other = seed("team/gateway-a/other-namespace/model");
+    const models = [
+      { provider: "team/gateway-a", id: "namespace/model" },
+      { provider: "team/gateway-b", id: "namespace/model" },
+      { provider: "team/gateway-a", id: "other-namespace/model" },
+    ];
     setActiveModelKey(actor);
-    const fake = registeredPi();
+    const fake = makeFakePi([]);
+    continualHarness(fake.pi);
 
-    const res = await runMutate(fake.tools, [
-      { op: "update", id: a.id, content: "edited through another provider" },
-      { op: "delete", id: b.id, reason: "stale" },
-    ]);
+    const res = await runMutate(
+      fake.tools,
+      [
+        { op: "update", id: a.id, content: "edited through another provider" },
+        { op: "delete", id: b.id, reason: "stale" },
+      ],
+      models,
+    );
     expect(res.structuredContent).toEqual({ applied: 2, created: 0, updated: 1, deleted: 1 });
     expect(getState().items.map((i) => [i.id, i.ownerModel])).toEqual([
       [a.id, owner],
       [other.id, other.ownerModel],
     ]);
-    expect((fake.entries[0]!.data as EntryData).mutation?.actor).toBe(actor);
+    expect((fake.entries[0]!.data as EntryData).mutation).toEqual({
+      actor,
+      ops: [
+        { op: "update", id: a.id, owner, audience: "model" },
+        { op: "delete", id: b.id, owner, audience: "model" },
+      ],
+    });
 
     await expect(
-      runMutate(fake.tools, [{ op: "delete", id: other.id, reason: "different model ID" }]),
+      runMutate(fake.tools, [{ op: "delete", id: other.id, reason: "different model ID" }], models),
     ).rejects.toThrow(`delete: item ${other.id} is owned by ${other.ownerModel}`);
     expect(fake.entries).toHaveLength(1);
+  });
+
+  it("does not confuse a slash in a provider with part of the model ID", async () => {
+    await cfg.use({ crossModel: { enabled: false } });
+    const item = seed("gateway-a/namespace/model");
+    setActiveModelKey("gateway-b/namespace/model");
+    const fake = registeredPi();
+    const models = [
+      { provider: "gateway-a/namespace", id: "model" },
+      { provider: "gateway-b", id: "namespace/model" },
+    ];
+    await expect(
+      runMutate(fake.tools, [{ op: "delete", id: item.id, reason: "stale" }], models),
+    ).rejects.toThrow(`delete: item ${item.id} is owned by ${item.ownerModel}`);
+    expect(getState().items).toEqual([item]);
+    expect(fake.entries).toHaveLength(0);
+  });
+
+  it("requires the exact owner key when no catalog entry matches it", async () => {
+    await cfg.use({ crossModel: { enabled: false } });
+    const item = seed("retired/namespace/model");
+    setActiveModelKey("current/namespace/model");
+    const fake = registeredPi();
+    const models = [{ provider: "current", id: "namespace/model" }];
+    const change = [{ op: "update", id: item.id, active: false }];
+    await expect(runMutate(fake.tools, change, models)).rejects.toThrow(
+      `update: item ${item.id} is owned by ${item.ownerModel}`,
+    );
+    expect(fake.entries).toHaveLength(0);
+
+    setActiveModelKey(item.ownerModel);
+    expect((await runMutate(fake.tools, change, models)).structuredContent.updated).toBe(1);
+    expect(getState().items[0]!.active).toBe(false);
+  });
+
+  it("rejects ownership when multiple catalog identities serialize to the same key", async () => {
+    await cfg.use({ crossModel: { enabled: false } });
+    const item = seed("gateway/namespace/model");
+    setActiveModelKey(item.ownerModel);
+    const fake = registeredPi();
+    const models = [
+      { provider: "gateway/namespace", id: "model" },
+      { provider: "gateway", id: "namespace/model" },
+    ];
+    await expect(
+      runMutate(fake.tools, [{ op: "update", id: item.id, active: false }], models),
+    ).rejects.toThrow("ambiguous model key in catalog");
+    expect(getState().items).toEqual([item]);
+    expect(fake.entries).toHaveLength(0);
   });
 
   it("with crossModel.enabled false the same update and delete are rejected with the exact two-model message", async () => {

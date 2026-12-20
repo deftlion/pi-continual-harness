@@ -11,8 +11,8 @@
 //    out). autoRefine / outcomeImportance / injection / proposer: unchanged
 //    (see below).
 //  - crossModel (issue #51): items marked `shared` inject under every model and
-//    any model can maintain any item. ON by default; `enabled: false` restores
-//    the pre-0.26 strict per-model isolation. `defaultAudience` picks the
+//    any model can maintain any item. ON by default; `enabled: false` scopes
+//    visibility to the owner key and checks edit ownership. `defaultAudience` picks the
 //    audience of creates that omit it ("model" unless set). `modelGroups`
 //    (the second PR on #51) groups binding keys that share one harness of
 //    `model` items; ignored while the switch is off.
@@ -122,9 +122,9 @@ export interface NormalizedIssueProposer {
  *  value here is always fully-populated. */
 export interface NormalizedCrossModel {
   /** Master switch, default true. With `false`, injection and default listing
-   *  are scoped to the owner key, update/delete require matching model IDs
-   *  regardless of provider, `audience` is ignored at the tool boundary, and
-   *  the audience migration is skipped. */
+   *  use the owner key, and update/delete require the owner key or an
+   *  unambiguous model ID match in the catalog. The tool ignores `audience`,
+   *  and session start skips the audience migration. */
   enabled: boolean;
   /** Audience of a create whose delta omits `audience`. Default "model":
    *  nothing reaches other models until it is declared general. */
@@ -294,7 +294,7 @@ export const DEFAULT_CONFIG: HarnessConfig = {
   // inject under every model and any model can maintain any item, with the
   // actor and owner recorded on the audited entry. New creates default to
   // `model`, so nothing crosses models until it is declared general.
-  // `crossModel.enabled: false` limits visibility and requires matching model IDs for edits.
+  // `crossModel.enabled: false` limits visibility and checks edit ownership.
   crossModel: DEFAULT_CROSS_MODEL,
   // ON by default: importance-ordered, maxPerKind 10, maxTokens 1500. A no-op
   // for small stores; protective as the harness accumulates. Opt out with

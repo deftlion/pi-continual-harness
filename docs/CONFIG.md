@@ -221,10 +221,11 @@ keys — `$schema` included — and a `/harness setup` rewrite preserves it.
   records the acting model and the owner.
   - **`enabled`** (default `true`): `false` limits injection and default
     `harness_list` results to the full `provider/id` owner key. `harness_mutate`
-    ignores `audience` and rejects updates and deletes when the model IDs
-    differ, regardless of provider. `/harness share` refuses to run, the
-    one-time audience migration is skipped, and `modelGroups` are ignored. Three
-    consequences are easy to miss:
+    ignores `audience` and allows updates and deletes from a different owner
+    key only when Pi's catalog unambiguously identifies both as the same
+    model ID. Unregistered keys can only match exactly; ambiguous keys are
+    rejected. `/harness share` refuses to run, the one-time audience migration
+    is skipped, and `modelGroups` are ignored. Three consequences are easy to miss:
     - **`/refine` prompt**: it carries no audience rule, because the field
       would be ignored.
     - **`harness_mutate`**: an `audience` the model sends anyway is dropped,

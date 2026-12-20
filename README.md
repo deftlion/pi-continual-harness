@@ -244,7 +244,7 @@ schemas (the same pattern pi ≥ 1.2 ships for its own `settings.json` /
 | `checks` | off, 20s / 10 per run | Opt-in deterministic checks: at `/refine`, run **trusted** items' `check` commands and record pass/fail as support ([below](#deterministic-checks-prose--code-graduation)). Agent-authored checks never auto-run — `/harness check [id]` runs any item explicitly. |
 | `issueProposer` | no known targets, hint on | Cross-package issue proposer: `repos` maps package names to GitHub `owner/repo` for `/harness propose-issue`; `refineHint` adds the cross-package section to the `/refine` prompt ([below](#cross-package-issue-proposer-ask-first)). Asking before filing is the invariant, not a setting. |
 | `classifier` | `model` unset, `auto: true` | Classifier enabling classifier-confirmed dedupe + the auto-refine gate. With `auto` (default), an unset `model` auto-resolves the hosted `github-copilot/microsoft-decision-1` on pi ≥ 1.5.1 with Copilot auth; set `model` to pin any classifier, or `auto: false` to require it. |
-| `crossModel` | on, default audience `"model"`, no groups | Cross-model items (0.26.0): `shared` items inject under every model and any model can maintain any item, audited. `enabled: false` restores strict per-model isolation; `defaultAudience` is the audience of a create that omits it ([below](#model-binding-per-model-isolation)). `modelGroups` lets models share one harness of `model` items ([Model groups](#model-groups)). |
+| `crossModel` | on, default audience `"model"`, no groups | Cross-model items (0.26.0): `shared` items inject under every model and any model can maintain any item, audited. `enabled: false` limits visibility and cross-provider edits; `defaultAudience` is the audience of a create that omits it ([below](#model-binding-per-model-isolation)). `modelGroups` lets models share one harness of `model` items ([Model groups](#model-groups)). |
 | `virtualBinding` | `"virtual"` | Model-binding key for router (virtual) models; `"physical"` keys by the routed model. |
 
 The package's autonomous paths (`autoImport`, `autoRefine`, `outcomeImportance`,
@@ -460,11 +460,11 @@ How the binding is set and respected:
   records the same `actor`.
   `/tree` to the entry before the batch undoes it.
 - **`crossModel.enabled: false` is the kill switch.** Injection and default
-  listings use the full `provider/id` owner key. The tool ignores `audience`
-  and rejects an update or delete when the model IDs differ, regardless of
-  provider, with
-  `update: item <id> is owned by <owner>, not the active model <actor>`.
-  The migration below is skipped too. Nothing is dropped silently: the
+  listings use the full `provider/id` owner key. `harness_mutate` ignores
+  `audience` and allows updates or deletes from the owner key, or from another
+  provider when Pi's catalog resolves both keys unambiguously to the same
+  model ID. An unregistered key can only match itself; an ambiguous key is
+  rejected. The migration below is skipped too. Nothing is dropped silently: the
   `/refine` prompt omits its audience rule, and when `harness_mutate` ignores
   an `audience` you sent, its result says so (nothing is rejected).
 - **One-time migration.** At session start, items without an audience get

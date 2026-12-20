@@ -91,23 +91,25 @@ let version = 0;
 // owner check survives only as the `crossModel.enabled: false` opt-out
 // (applyDeltas' strictOwnership).
 //
-// The model-facing tools (harness_list / harness_mutate) receive NO ctx, so
-// they cannot read the active model at execute time. before_agent_start always
-// fires first in a turn WITH ctx.model, so it caches the active key here; the
-// tools then read the cache to stamp/filter. Undefined cache (no turn
-// started) is treated as "model unknown" — tools fall back gracefully
-// (create orphans, list all).
+// The model-facing tools use the effective binding cached by the turn hooks.
+// Unlike ctx.model alone, it reflects the physical routing policy. An
+// undefined key is treated as "model unknown" (create orphans, list all).
 let activeModelKey: string | undefined;
 
 // Same pattern for the session's project slug: the durable-layer stamp for
-// scope:"project" deltas that arrive without an explicit slug (the
-// model-facing tools have no ctx). Cached once per session_start from ctx.cwd
+// scope:"project" deltas that arrive without an explicit slug.
+// Cached once per session_start from ctx.cwd
 // so scope stamps are stable no matter where a delta originates.
 let sessionProject: string | undefined;
 
+interface ModelIdentity {
+  provider: string;
+  id: string;
+}
+
 /** Canonical owner key for a model: "provider/id". Accepts the structural
  *  shape of pi-ai's Model (provider + id) without importing the type. */
-export function modelKey(m?: { provider: string; id: string }): string | undefined {
+export function modelKey(m?: ModelIdentity): string | undefined {
   return m ? `${m.provider}/${m.id}` : undefined;
 }
 
@@ -173,9 +175,11 @@ interface ApplyOptions {
   /** Audience stamped on a create whose delta omits it (the configured
    *  `crossModel.defaultAudience`); "model" when unset. */
   defaultAudience?: Audience;
-  /** Require matching model IDs on update/delete, regardless of provider.
+  /** Restrict update/delete to the owner key or an unambiguous catalog match.
    *  Off by default: any model may maintain any item. */
   strictOwnership?: boolean;
+  /** Catalog identities used only in strict mode; no catalog means exact keys only. */
+  ownershipModels?: readonly ModelIdentity[];
 }
 
 /** One applied delta paired with the audit op it contributes to the batch's
@@ -186,20 +190,26 @@ interface AppliedWithOp {
   op: MutationOp;
 }
 
+type OwnerMatcher = (owner: string) => "match" | "mismatch" | "ambiguous";
+
 /** Apply a single delta against the in-memory state. Does not persist.
  *  Returns the applied delta plus the audit op naming the touched item's
  *  owner and audience as the batch leaves it.
  *  `actorModel`, when set, is the model driving the turn: it stamps creates
  *  (items whose delta names no owner) and is recorded as the audit's actor.
- *  It restricts update/delete to matching model IDs ONLY when
- *  `opts.strictOwnership` is set (the `crossModel.enabled: false` opt-out) —
- *  by default any model can maintain any item.
+ *  `matchesOwner` gates update/delete only in strict mode; by default any
+ *  model can maintain any item.
  *  `opts.authoredBy`, when set, is the WRITING SURFACE's trust class: creates
  *  stamp it, and updates flip an item's provenance to it ONLY when the delta
  *  rewrites content (provenance = last content write). The flip only ever
  *  moves trusted → agent, so an agent edit can never upgrade trust; owner
  *  surfaces pass no opts and never stamp (absence = trusted). */
-function applyOne(delta: Delta, actorModel?: string, opts?: ApplyOptions): AppliedWithOp {
+function applyOne(
+  delta: Delta,
+  actorModel?: string,
+  opts?: ApplyOptions,
+  matchesOwner?: OwnerMatcher,
+): AppliedWithOp {
   if (delta.op === "create") {
     const now = Date.now();
     const item: HarnessItem = {
@@ -241,7 +251,7 @@ function applyOne(delta: Delta, actorModel?: string, opts?: ApplyOptions): Appli
     const idx = state.items.findIndex((i) => i.id === delta.id);
     if (idx < 0) throw new Error(`update: no item with id ${delta.id}`);
     const before = state.items[idx]!;
-    assertOwnsItem("update", delta.id, before, actorModel, opts?.strictOwnership);
+    assertOwnsItem("update", before, actorModel, matchesOwner);
     // `updatedAt` is the DECAY PROXY: decayAfterDays and the trial pass read it
     // as "when was this item last worth something", which is why
     // migrateAudience and applyTrialDecay leave it alone. An update that
@@ -306,7 +316,7 @@ function applyOne(delta: Delta, actorModel?: string, opts?: ApplyOptions): Appli
   // delete
   const idx = state.items.findIndex((i) => i.id === delta.id);
   if (idx < 0) throw new Error(`delete: no item with id ${delta.id}`);
-  assertOwnsItem("delete", delta.id, state.items[idx]!, actorModel, opts?.strictOwnership);
+  assertOwnsItem("delete", state.items[idx]!, actorModel, matchesOwner);
   // Tombstone the removal (recreate detection): kind + content + whatever
   // recreate count the lineage already had, so a later near-identical create
   // carries the FULL history (see tombstones.ts).
@@ -350,27 +360,42 @@ function applyDeltaScope(
   item.project = slug;
 }
 
-/** Strip the provider prefix, preserving any slashes within the model ID. */
-function modelIdFromKey(key: string): string | undefined {
-  const slash = key.indexOf("/");
-  return slash > 0 && slash < key.length - 1 ? key.slice(slash + 1) : undefined;
+/** Both provider and ID can contain slashes. Match complete catalog keys
+ *  instead of parsing them. A key naming multiple identities is ambiguous;
+ *  an absent key can still match itself, but not a different provider. */
+function strictOwnerMatcher(actor: string, models: readonly ModelIdentity[] = []): OwnerMatcher {
+  const ids = new Map<string, string | null>();
+  for (const model of models) {
+    const key = modelKey(model);
+    if (key === undefined || !model.provider || !model.id) continue;
+    const previous = ids.get(key);
+    ids.set(key, previous === undefined || previous === model.id ? model.id : null);
+  }
+  const actorId = ids.get(actor);
+  return (owner) => {
+    const ownerId = ids.get(owner);
+    if (actorId === null || ownerId === null) return "ambiguous";
+    if (owner && owner === actor) return "match";
+    if (actorId !== undefined && ownerId === actorId) return "match";
+    return "mismatch";
+  };
 }
 
-/** In strict-ownership mode (`crossModel.enabled: false`), require matching
- *  model IDs. Skip the check when the actor is unknown. A mismatch rejects
- *  the whole batch; stored and audited keys retain their providers. */
 function assertOwnsItem(
   op: "update" | "delete",
-  id: string,
   item: HarnessItem,
   actorModel?: string,
-  strict?: boolean,
+  matchesOwner?: OwnerMatcher,
 ): void {
-  if (!strict || actorModel === undefined) return;
-  const ownerId = modelIdFromKey(item.ownerModel);
-  if (ownerId === undefined || ownerId !== modelIdFromKey(actorModel)) {
+  const result = matchesOwner?.(item.ownerModel);
+  if (result === "ambiguous") {
     throw new Error(
-      `${op}: item ${id} is owned by ${item.ownerModel || "(orphan)"}, not the active model ${actorModel}`,
+      `${op}: ambiguous model key in catalog (item ${item.id} owner ${item.ownerModel}, active model ${actorModel})`,
+    );
+  }
+  if (result === "mismatch") {
+    throw new Error(
+      `${op}: item ${item.id} is owned by ${item.ownerModel || "(orphan)"}, not the active model ${actorModel}`,
     );
   }
 }
@@ -392,7 +417,7 @@ function assertOwnsItem(
  * harness_mutate tool and /refine's direct-apply proposers — so their
  * creates/rewrites stamp `provenance: "agent"`; owner surfaces omit it.
  * `opts.defaultAudience` is the audience of creates whose delta omits it.
- * `opts.strictOwnership` requires matching model IDs on update/delete.
+ * `opts.strictOwnership` checks ownership on update/delete when the actor is known.
  */
 export function applyDeltas(
   deltas: Delta[],
@@ -403,8 +428,12 @@ export function applyDeltas(
   const snapshotBefore = { items: state.items.map((i) => ({ ...i })) };
   const versionBefore = version;
   const results: AppliedWithOp[] = [];
+  const matchesOwner =
+    opts?.strictOwnership && actorModel !== undefined
+      ? strictOwnerMatcher(actorModel, opts.ownershipModels)
+      : undefined;
   try {
-    for (const d of deltas) results.push(applyOne(d, actorModel, opts));
+    for (const d of deltas) results.push(applyOne(d, actorModel, opts, matchesOwner));
   } catch (err) {
     // Roll back in-memory state on failure.
     state = snapshotBefore;

@@ -351,17 +351,17 @@ note. Every item now carries an **audience** next to its owner
   any item. The batch's `harness-state` entry carries
   `mutation: { actor, ops: [{ op, id, owner, audience }] }` (before, the
   acting model was recorded nowhere), and the tool result names the owner of
-  a foreign item. `/tree` and the kill switch are the undo.
+  a foreign item. `/tree` can undo a batch; the kill switch restricts future edits.
 - **Default audience `model`** (`crossModel.defaultAudience`). Nothing
   crosses models until the writing model or the owner declares it `shared`,
   and an agent-authored item keeps its `(unverified)` marker wherever it is
   injected. Three mitigations keep general
   lessons from staying local by accident: one audience rule in the `/refine`
   prompt, the `share-backlog` status hint, and `/harness share`.
-- **Kill switch** `crossModel.enabled: false`: the pre-0.26 isolation, whole.
-  Own items only in injection and the default listings, the two-model
-  ownership error, `audience` stripped at the tool boundary, migration
-  skipped. Nothing is dropped silently: the `/refine` prompt omits its
+- **Kill switch** `crossModel.enabled: false`: own items only in injection
+  and default listings. Edits require the owner key or an unambiguous same-ID
+  catalog match. The tool strips `audience` and session start skips migration.
+  Nothing is dropped silently: the `/refine` prompt omits its
   audience rule, the `harness_mutate` result warns when it ignored an
   `audience`, and `/harness adopt` offers `shared` source items (the adopter
   is not injected them then).

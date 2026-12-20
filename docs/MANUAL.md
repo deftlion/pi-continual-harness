@@ -129,10 +129,10 @@ purpose; before that every item was bound to its owner alone.
   the model that notices it is stale must be able to fix it. The batch's
   `harness-state` entry records the acting model and the owner of every
   touched item (the `mutation` record, see [§12](#12-safety-audit--rollback)),
-  and the `harness_mutate` result names them. `crossModel.enabled: false`
-  requires matching model IDs for updates and deletes. The `/refine` prompt
-  carries no audience rule, and `harness_mutate` says so in its result when it
-  ignores an `audience`.
+  and the `harness_mutate` result names them. With `crossModel.enabled: false`,
+  updates and deletes across providers require an unambiguous model ID match
+  in Pi's catalog. The `/refine` prompt carries no audience rule, and
+  `harness_mutate` reports when it ignores an `audience`.
 - **Migration.** At session start, items without an audience are stamped
   `"model"` in ONE audited entry. No other field changes, so decay and trust
   are unaffected. See [§4](#4-the-harness-state-store).
@@ -1158,13 +1158,12 @@ silently:
   The same ops are in `details.crossModel`.
 - `/tree` to the entry before the batch undoes it.
 
-With `crossModel.enabled: false`, `update` and `delete` require the same model
-ID, even if the actor and owner use different providers. A different model ID
-rolls the whole batch back with an error
-(`update: item <id> is owned by <owner>, not the active model <actor>`). A
-`create`/`update` that sends `audience` anyway is applied without it, and the
-result carries a non-blocking warning, so the agent learns that nothing was
-shared:
+With `crossModel.enabled: false`, `update` and `delete` require the owner key
+or a match between two keys that Pi's catalog unambiguously resolves to the
+same model ID. Unregistered keys can only match themselves, and a catalog
+collision is rejected even on an exact key match. An ownership rejection
+rolls back the whole batch. A `create`/`update` that sends `audience` anyway
+is applied without it, and the result warns that nothing was shared:
 
 ```text
 crossModel is disabled (crossModel.enabled: false in harness.json): audience was ignored on N delta(s); nothing was shared.
@@ -1405,7 +1404,7 @@ The long-form, key-by-key reference lives in [CONFIG.md](CONFIG.md).
 | `outcomeImportance.enabled` | `false` | bool | Opt-in **autonomous** importance promotion. Off by default. |
 | `outcomeImportance.bump` | `0.03` | finite number | Per-reference importance bump. Non-numeric → default (coerced; prevents NaN corruption). |
 | `classifier.model` | *(unset)* | `"provider/id"` or bare id | Opt-in **classifier model** (pi ≥ 0.99) from the classifier catalog — e.g. `"typesafe/jev-latest"` or a local llama.cpp classifier. With pi ≥ 1.1.0 the catalog also offers OpenAI's GPT-6 Luna (Decisions API, e.g. `"openai/gpt-6-luna"`, needs `OPENAI_API_KEY`) and the native llama.cpp decision models (Julia-1, Laya, Kev, lev, OpenJev through `/v1/systemone`, llama.cpp ≥ 0.6.0 — listed only as classifiers, ideal as a free local gate). Enables classifier-confirmed dedupe (candidate pairs confirmed by one batched yes/no call; errors fall back to the rule-based plan) and the auto-refine `gate`. Unset/unresolvable → every classifier feature degrades to its no-classifier behavior. |
-| `crossModel.enabled` | `true` | bool | Master switch for **cross-model items** (0.26.0; see [§1 → Model binding](#model-binding-per-model-isolation)). With `false`, injection and default `harness_list` use the full `provider/id` owner key, `harness_mutate` ignores `audience` and rejects updates and deletes when model IDs differ, and the audience migration is skipped. Nothing is dropped silently: the `/refine` prompt carries no audience rule, `harness_mutate` warns when it ignored an `audience`, and `/harness adopt` offers `shared` source items. |
+| `crossModel.enabled` | `true` | bool | Master switch for **cross-model items** (0.26.0; see [§1 → Model binding](#model-binding-per-model-isolation)). With `false`, injection and default `harness_list` use the full `provider/id` owner key, `harness_mutate` ignores `audience` and requires either the owner key or an unambiguous same-ID catalog match for updates and deletes, and the audience migration is skipped. Nothing is dropped silently: the `/refine` prompt carries no audience rule, `harness_mutate` warns when it ignored an `audience`, and `/harness adopt` offers `shared` source items. |
 | `crossModel.defaultAudience` | `"model"` | `model` \| `shared` | Audience of a `create` whose delta omits `audience` (`harness_mutate` and direct-apply proposers alike). `"model"` keeps it with the model that wrote it: nothing crosses models until the writing model or the owner declares it `shared`, and an agent-authored item keeps its `(unverified)` marker wherever it is injected. The `"shared"` setting injects every new item under every model from the start. |
 | `crossModel.modelGroups` | *(none)* | group id → model keys | **Model groups**: models that share one harness of `model` items. A `model` item owned by a member is injected under, and maintainable from, every member. A key may be in one group (two groups that share a key merge), each group needs at least two keys, and the block is ignored with `crossModel.enabled: false`. See [§1 → Model binding](#model-binding-per-model-isolation) and [CONFIG.md](CONFIG.md). |
 | `virtualBinding` | `"virtual"` | `virtual` \| `physical` | How the model-binding key treats **virtual models** (routers). `virtual`: key = the selection's own id (pre-0.12 behavior). `physical`: when the selection is virtual, key = the physical model behind the latest successful response on the branch; before the first response the key is unknown (creates orphan, adopted on first contact). |
@@ -2123,8 +2122,10 @@ per-model, set `"crossModel": { "enabled": false }`.
 Since 0.26.0 any model can maintain any item: every model is injected the
 `shared` ones, so the model that notices a stale note can fix it. The batch's
 `harness-state` entry records the acting model and the owner (`mutation`),
-and the `harness_mutate` result named the owner. Undo it with `/tree`, or
-restore the pre-0.26 owner check with `"crossModel": { "enabled": false }`.
+and the `harness_mutate` result names the owner. Undo the batch with `/tree`.
+To restrict future edits, set `"crossModel": { "enabled": false }`. This
+still allows another provider to update or delete the note when Pi's catalog
+unambiguously resolves both keys to the same model ID.
 
 **A shared item became model-bound after `/harness import`.**
 The file carries an explicit `audience: model` line for that item, and an

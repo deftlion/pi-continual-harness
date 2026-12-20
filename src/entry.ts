@@ -104,8 +104,8 @@ export default function continualHarness(pi: ExtensionAPI): void {
     ),
   );
   pi.registerTool(
-    harnessMutateTool(async (_toolCallId, params) =>
-      (await import("./tools.js")).executeHarnessMutate(pi, params),
+    harnessMutateTool(async (_toolCallId, params, _signal, _onUpdate, ctx) =>
+      (await import("./tools.js")).executeHarnessMutate(pi, params, ctx),
     ),
   );
 
